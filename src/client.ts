@@ -53,7 +53,16 @@ export class ClientQuest extends Client {
 		if (!token) {
 			throw new Error('Token is required to initialize the client.');
 		}
-		const rest = new REST({ version: '10', makeRequest }).setToken(token);
+		const rest = new REST({
+			version: '10',
+			makeRequest,
+			rejectOnRateLimit: (info: any) => {
+				// If route is /enroll, never sleep on rate limit — reject immediately so bot skips
+				if (info?.route?.includes('enroll')) return true;
+				const waitMs = Math.max(info?.retryAfter ?? 0, info?.timeToReset ?? 0);
+				return waitMs > 5_000;
+			},
+		}).setToken(token);
 		rest.on('rateLimited', (info: any) => {
 			console.warn(
 				`\n[RateLimit]\n` +

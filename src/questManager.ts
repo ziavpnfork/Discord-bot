@@ -57,6 +57,7 @@ export class QuestManager implements Iterable<Quest> {
 				console.log(
 					`Added excluded quest "${quest.config.messages.quest_name}" to the quest manager.`,
 				);
+				(quest as any).isExcluded = true;
 				this.quests.set(quest.id, quest);
 			})
 			.catch((err) => {
@@ -114,9 +115,23 @@ export class QuestManager implements Iterable<Quest> {
 	}
 
 	filterQuestsValidToDo() {
-		return this.list().filter(
-			(quest) => !quest.isCompleted() && !quest.isExpired(),
-		);
+		const now = Date.now();
+		return this.list().filter((quest) => {
+			if (quest.isCompleted()) return false;
+			if (quest.isExpired()) return false;
+			
+			const startTime = quest.config.starts_at ? new Date(quest.config.starts_at).getTime() : 0;
+			if (startTime > now) {
+				const dateStr = new Date(startTime).toLocaleString();
+				console.log(
+					`[Skip] Quest "${quest.config.messages.quest_name}" еще не начался на серверах (старт: ${dateStr}) — пропуск.`,
+				);
+				return false;
+			}
+
+			// Пытаемся выполнить ВСЕ квесты, включая региональные и дубликаты!
+			return true;
+		});
 	}
 
 	filterQuestsValidToRedeem() {
@@ -153,7 +168,6 @@ export class QuestManager implements Iterable<Quest> {
 	 * @warning This API is heavily rate-limited (45 minutes). Use with caution.
 	 */
 	acceptQuest(quest: Quest, isAndroid = false): Promise<Quest | undefined> {
-		// console.log(`Accepting quest "${questId}"...`);
 		return this.client.rest
 			.post(`/quests/${quest.id}/enroll`, {
 				body: {
@@ -279,11 +293,15 @@ export class QuestManager implements Iterable<Quest> {
 			try {
 				await this.acceptQuest(quest, isAndroid);
 			} catch (err: any) {
-				console.error(
-					`Failed to enroll in quest "${questName}".`,
-					err?.message,
+				const isRateLimit = err?.name === 'RateLimitError' || err?.message?.includes('rate limit');
+				const retrySec = err?.retryAfter ? Math.ceil(err.retryAfter / 1000) : null;
+				const reason = isRateLimit
+					? `Лимит запросов Discord на запись (Rate limit cooldown ${retrySec ? retrySec + 's' : ''})`
+					: (err?.rawError?.message || err?.message || String(err));
+				console.warn(
+					`[Skip] Failed to enroll in quest "${questName}" — skipping: ${reason}`,
 				);
-				this.client.setQuestError(quest.id, `Не удалось записаться: ${err?.message ?? 'ошибка'}`);
+				this.client.setQuestError(quest.id, `Не удалось записаться (${reason})`);
 				return;
 			}
 		} else {
