@@ -146,3 +146,27 @@ Quest "Alloyed Collective Gupdoption" completed!
 * [The idea of using GitHub Actions as a server to run the selfbot is from manishbhaiii](https://github.com/manishbhaiii/Discord-Quest-Auto-Completion-Selfbot)
 
 *README compiled with assistance from AI.*
+
+## 🌍 Дубли квестов из других стран (ur.io)
+
+Discord показывает часть квестов только в определённых странах (они приходят в `excluded_quests`).
+Бот принимает такие дубли через HTTPS-прокси [ur.io](https://ur.io) нужной страны, а выполняет их уже с обычного IP GitHub Actions.
+
+**Как это работает за один запуск**
+1. Из ответа `/quests/@me` берутся `excluded_quests` (без лишних запросов).
+2. Отсеиваются просроченные, ещё не начавшиеся, уже выполненные и уже принятые.
+3. Страна: `api.discordquest.com/api/regions` → ссылка квеста (`cta_config.link`) → язык названия/описания.
+4. Для каждой страны создаётся 1 прокси ur.io, через него принимаются все квесты этой страны, прокси удаляется.
+   Лимит free-плана (5 прокси в минуту) бот выжидает сам и продолжает.
+5. Принятые квесты сразу выполняются параллельно со всеми остальными.
+
+**Секреты (Settings → Secrets and variables → Actions)** — достаточно одного:
+
+| Секрет | Что это |
+|---|---|
+| `UR_AUTH_CODE` | Auth code с ur.io. Бот сам обменяет его на токен и дальше будет продлевать |
+| `UR_JWT` | Готовый токен ur.io (продлевается автоматически) |
+| `UR_API_KEY` | API-ключ ur.io, если есть (не истекает) |
+| `GH_PAT` *(необяз.)* | Fine-grained PAT с правом **Secrets: Read and write** на этот репозиторий — продлённый токен будет записываться в `UR_JWT` |
+
+**Переменные (вкладка Variables, все необязательные):** `UR_PRO=1`, `DUP_ENABLED=0`, `DUP_MAX_PER_RUN`, `DUP_COUNTRY_OVERRIDES` (JSON `{"<quest_id>":"DE"}`), `ENROLL_MAX_WAIT_SEC`.

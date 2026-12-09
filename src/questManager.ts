@@ -165,9 +165,15 @@ export class QuestManager implements Iterable<Quest> {
 	 * Enroll in a quest.
 	 * @param quest quest to enroll in
 	 * @param isAndroid boolean
+	 * @param opts.dispatcher undici dispatcher (например ProxyAgent ur.io для дублей из других стран)
+	 * @param opts.timezone часовой пояс страны для заголовка x-discord-timezone
 	 * @warning This API is heavily rate-limited (45 minutes). Use with caution.
 	 */
-	acceptQuest(quest: Quest, isAndroid = false): Promise<Quest | undefined> {
+	acceptQuest(
+		quest: Quest,
+		isAndroid = false,
+		opts: { dispatcher?: unknown; timezone?: string } = {},
+	): Promise<Quest | undefined> {
 		return this.client.rest
 			.post(`/quests/${quest.id}/enroll`, {
 				body: {
@@ -180,11 +186,14 @@ export class QuestManager implements Iterable<Quest> {
 				},
 				headers: {
 					AndroidRequest: isAndroid ? 'true' : 'false',
+					...(opts.timezone ? { QuestTimezone: opts.timezone } : {}),
 				},
+				...(opts.dispatcher ? { dispatcher: opts.dispatcher as any } : {}),
 			})
 			.then((r) => {
-				const q = this.get(quest.id);
-				q?.updateUserStatus(r as any);
+				const q = this.get(quest.id) ?? quest;
+				if (r && typeof r === 'object') q.updateUserStatus(r as any);
+				if (q !== quest && r && typeof r === 'object') quest.updateUserStatus(r as any);
 				return q;
 			});
 	}

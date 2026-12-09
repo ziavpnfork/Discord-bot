@@ -9,6 +9,9 @@ export class Utils extends null {
 		let myHeaders = new Headers(init);
 		const isAndroidRequest = myHeaders.get('AndroidRequest') === 'true';
 		myHeaders.delete('AndroidRequest');
+		// Часовой пояс страны прокси (для записи на дубли из других стран)
+		const questTimezone = myHeaders.get('QuestTimezone');
+		myHeaders.delete('QuestTimezone');
 		myHeaders.set(
 			'Authorization',
 			myHeaders.get('Authorization')!.replace('Bot ', ''),
@@ -28,6 +31,7 @@ export class Utils extends null {
 				Utils.makeDesktopHeaders(true, true),
 			);
 		}
+		if (questTimezone) myHeaders.set('x-discord-timezone', questTimezone);
 		return myHeaders;
 	}
 	public static makeDesktopHeaders(

@@ -43,6 +43,8 @@ WebSocketShard.prototype.send = async function (payload: GatewaySendPayload) {
 
 export class ClientQuest extends Client {
 	public questManager: QuestManager | null = null;
+	/** Сырой ответ /quests/@me последнего запроса (нужен для excluded_quests). */
+	public lastQuestsResponse: AllQuestsResponse | null = null;
 	public websocketManager: WebSocketManager;
 	public webhook = new WebhooksAPI(new REST());
 	public readonly completedQuests = new Set<string>();
@@ -120,13 +122,14 @@ export class ClientQuest extends Client {
 	fetchQuests(fetchExcludedQuests = false) {
 		return this.rest
 			.get('/quests/@me')
-			.then((response) =>
-				QuestManager.fromResponse(
+			.then((response) => {
+				this.lastQuestsResponse = response as AllQuestsResponse;
+				return QuestManager.fromResponse(
 					this,
 					response as AllQuestsResponse,
 					fetchExcludedQuests,
-				),
-			)
+				);
+			})
 			.then((manager) => {
 				this.questManager = manager;
 				return manager;

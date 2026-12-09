@@ -5,10 +5,15 @@ on:
     schedule:
         - cron: '15 0 * * *'
 
+# Один запуск за раз — иначе два бота будут делить один прокси ur.io и один токен
+concurrency:
+    group: quest-bot
+    cancel-in-progress: false
+
 jobs:
     run-bot:
         runs-on: ubuntu-latest
-        timeout-minutes: 60
+        timeout-minutes: 75
 
         steps:
             - name: Checkout repository
@@ -27,9 +32,48 @@ jobs:
                     npm install
                   fi
 
+            # Состояние между запусками: зашифрованный токен ur.io, принятые/выполненные дубли
+            - name: Restore bot state
+              uses: actions/cache/restore@v4
+              with:
+                  path: .ur-cache
+                  key: ur-state-${{ github.run_id }}
+                  restore-keys: |
+                      ur-state-
+
             - name: Run the bot
               env:
                   TOKEN: ${{ secrets.TOKEN }}
                   WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+                  YES_CAPTCHA_API_KEY: ${{ secrets.YES_CAPTCHA_API_KEY }}
+                  # ur.io — достаточно ОДНОГО из трёх
+                  UR_API_KEY: ${{ secrets.UR_API_KEY }}
+                  UR_JWT: ${{ secrets.UR_JWT }}
+                  UR_AUTH_CODE: ${{ secrets.UR_AUTH_CODE }}
+                  # Необязательные настройки (Settings → Secrets and variables → Actions → Variables)
+                  UR_PRO: ${{ vars.UR_PRO }}
+                  DUP_ENABLED: ${{ vars.DUP_ENABLED }}
+                  DUP_MAX_PER_RUN: ${{ vars.DUP_MAX_PER_RUN }}
+                  DUP_COUNTRY_OVERRIDES: ${{ vars.DUP_COUNTRY_OVERRIDES }}
+                  ENROLL_MAX_WAIT_SEC: ${{ vars.ENROLL_MAX_WAIT_SEC }}
               run: |
                   npm run github
+
+            - name: Save bot state
+              if: always() && hashFiles('.ur-cache/state.json') != ''
+              uses: actions/cache/save@v4
+              with:
+                  path: .ur-cache
+                  key: ur-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+            # Необязательно: если задан секрет GH_PAT — продлённый токен ur.io записывается
+            # обратно в секрет UR_JWT, и он не потеряется, даже если кэш удалится.
+            - name: Update UR_JWT secret
+              if: always()
+              env:
+                  GH_TOKEN: ${{ secrets.GH_PAT }}
+              run: |
+                  if [ -z "$GH_TOKEN" ]; then echo "GH_PAT не задан — пропускаю обновление UR_JWT"; exit 0; fi
+                  if [ ! -s .ur-secret/ur_jwt.txt ]; then echo "Новый токен не получен — пропускаю"; exit 0; fi
+                  gh secret set UR_JWT --repo "$GITHUB_REPOSITORY" < .ur-secret/ur_jwt.txt && echo "UR_JWT обновлён"
+                  rm -f .ur-secret/ur_jwt.txt
