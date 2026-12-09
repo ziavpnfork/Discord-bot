@@ -272,7 +272,11 @@ export class UrProxyManager {
 			mask(res.auth_token);
 			mask(r.data?.by_client_jwt);
 			this.created++;
-			const proxy: UrProxy = { clientId, country, url, agent: new ProxyAgent({ uri: url }) };
+			// бесплатные выходы ur.io медленные — стандартных 10 с на соединение не хватает
+			const proxy: UrProxy = {
+				clientId, country, url,
+				agent: new ProxyAgent({ uri: url, requestTls: { timeout: 30_000 } as any, proxyTls: { timeout: 30_000 } as any }),
+			};
 			this.active.add(proxy);
 			console.log(`[ur.io] Создан прокси ${country} (${this.created} за запуск).`);
 			return proxy;
@@ -283,10 +287,14 @@ export class UrProxyManager {
 	/** Реальная страна выхода прокси (прокси может подняться не сразу — несколько попыток). */
 	async exitCountry(proxy: UrProxy): Promise<string | null> {
 		const endpoints = ['https://api.bringyour.com/my-ip-info', 'https://ipwho.is/', 'https://ipinfo.io/json'];
-		for (let attempt = 0; attempt < 4; attempt++) {
+		// Общий лимит на проверку, чтобы медленный прокси не вешал запись на минуты
+		const deadline = Date.now() + (Number(process.env.UR_EXIT_CHECK_SEC) || 40) * 1000;
+		for (let attempt = 1; Date.now() < deadline; attempt++) {
 			for (const url of endpoints) {
+				const left = deadline - Date.now();
+				if (left <= 1_000) break;
 				try {
-					const res = await fetch(url, { dispatcher: proxy.agent, signal: AbortSignal.timeout(12_000) });
+					const res = await fetch(url, { dispatcher: proxy.agent, signal: AbortSignal.timeout(Math.min(10_000, left)) });
 					if (!res.ok) continue;
 					const json: any = await res.json().catch(() => null);
 					const cc = findCountryCode(json) ?? (typeof json?.country === 'string' && /^[a-z]{2}$/i.test(json.country) ? json.country.toUpperCase() : null);
@@ -298,8 +306,12 @@ export class UrProxyManager {
 					/* прокси ещё поднимается */
 				}
 			}
-			await sleep(3_000);
+			if (Date.now() < deadline - 3_000) {
+				console.log(`[ur.io] ${proxy.country}: прокси пока не отвечает (попытка ${attempt}), жду...`);
+				await sleep(3_000);
+			} else break;
 		}
+		console.warn(`[ur.io] ${proxy.country}: прокси не ответил за отведённое время.`);
 		return null;
 	}
 

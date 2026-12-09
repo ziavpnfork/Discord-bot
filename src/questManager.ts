@@ -8,6 +8,7 @@ import type {
 } from './interface';
 import { Quest } from './quest';
 import { Utils } from './utils';
+import { setQuestProgress } from './progress';
 import { buildConnector, Client } from 'undici';
 
 export class QuestManager implements Iterable<Quest> {
@@ -420,6 +421,7 @@ export class QuestManager implements Iterable<Quest> {
 					)) as any;
 					completed = res.completed_at != null;
 					secondsDone = Math.min(secondsNeeded, timestamp);
+					setQuestProgress(quest.id, secondsDone, secondsNeeded);
 				}
 
 				if (timestamp >= secondsNeeded) {

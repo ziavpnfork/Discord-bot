@@ -24,13 +24,15 @@ const CFG = {
 	enabled: !/^(0|false|off|no)$/i.test(process.env.DUP_ENABLED ?? ''),
 	maxPerRun: num(process.env.DUP_MAX_PER_RUN, 0), // 0 = все недостающие
 	maxCountriesPerQuest: num(process.env.DUP_MAX_COUNTRIES, 3),
-	maxAgeDays: num(process.env.DUP_MAX_AGE_DAYS, 60),
+	// возраст по ID используется ТОЛЬКО чтобы не делать лишние GET /quests/{id} для явного старья
+	maxAgeDays: num(process.env.DUP_MAX_AGE_DAYS, 180),
 	maxLookups: num(process.env.DUP_MAX_LOOKUPS, 40),
 	minLeftMin: num(process.env.DUP_MIN_LEFT_MIN, 30),
 	enrollDelayMs: num(process.env.DUP_ENROLL_DELAY_MS, 3000),
 	enrollMaxWaitSec: num(process.env.ENROLL_MAX_WAIT_SEC, 90),
 	proxyRetries: num(process.env.UR_PROXY_RETRIES, 2),
-	strictCountry: /^(1|true|yes)$/i.test(process.env.UR_STRICT_COUNTRY ?? ''),
+	// прокси, который не ответил на проверку страны, считаем нерабочим и пересоздаём
+	strictCountry: !/^(0|false|no)$/i.test(process.env.UR_STRICT_COUNTRY ?? ''),
 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -119,7 +121,7 @@ function parseOverrides(): Record<string, string | string[]> {
 	}
 }
 
-type EnrollErrKind = 'rate' | 'captcha' | 'blocked' | 'already' | 'network' | 'region';
+type EnrollErrKind = 'rate' | 'captcha' | 'blocked' | 'already' | 'network' | 'unknown' | 'region';
 function classifyEnrollError(err: any): { kind: EnrollErrKind; retryMs: number; message: string } {
 	const raw = err?.rawError ?? {};
 	const status: number | undefined = err?.status ?? err?.statusCode;
@@ -135,6 +137,7 @@ function classifyEnrollError(err: any): { kind: EnrollErrKind; retryMs: number; 
 	if (raw?.captcha_key || raw?.captcha_sitekey) return { kind: 'captcha', retryMs: 0, message: 'Discord запросил капчу' };
 	if (/enrollment.*blocked|blocked until|suspend/i.test(message)) return { kind: 'blocked', retryMs: 0, message };
 	if (/already/i.test(message)) return { kind: 'already', retryMs: 0, message };
+	if (/unknown quest/i.test(message)) return { kind: 'unknown', retryMs: 0, message: 'Discord: Unknown quest (не отдаёт этот квест аккаунту)' };
 	const code = String(err?.code ?? err?.cause?.code ?? '');
 	if (
 		(typeof status === 'number' && [407, 502, 503, 504].includes(status)) ||
@@ -176,9 +179,10 @@ export async function runDuplicates(
 	console.log(`[Dup] В excluded_quests: ${excluded.length}`);
 	if (!excluded.length) return summary;
 
-	// Отсев без запросов: уже выполненные и явно старые (по дате в ID)
+	// Отсев без запросов: только уже выполненные. Дату в ID НЕ используем как «просрочен»:
+	// региональные копии создаются за 2–3 месяца до конца кампании (Werwulf DE/FR/IT… — ID от сентября, живут до 22.12).
 	const maxAgeMs = CFG.maxAgeDays * 24 * 3600 * 1000;
-	const fresh = excluded.filter((e: any) => !state.done[e.id] && now - snowflakeTime(e.id) < maxAgeMs);
+	const fresh = excluded.filter((e: any) => !state.done[e.id]);
 
 	const needConfig = fresh.some((e: any) => !configOf(e));
 	const [dqRaw, regionsRaw] = await Promise.all([
@@ -197,12 +201,12 @@ export async function runDuplicates(
 	const items: PlanItem[] = [];
 	let lookups = 0;
 	let upcoming = 0;
-	let expired = excluded.length - fresh.length;
+	let expired = 0;
 
 	for (const entry of fresh as any[]) {
 		const id: string = entry.id;
 		let cfg = configOf(entry) ?? configOf(dqMap.get(id));
-		if (!cfg && lookups < CFG.maxLookups) {
+		if (!cfg && lookups < CFG.maxLookups && now - snowflakeTime(id) < maxAgeMs) {
 			lookups++;
 			try {
 				cfg = configOf(await client.rest.get(`/quests/${id}`));
@@ -419,6 +423,13 @@ async function enrollCountry(
 						proxy = await getProxy();
 						if (!proxy) break;
 						continue;
+					}
+					if (e.kind === 'unknown') {
+						// Discord вообще не отдаёт квест — другие страны пробовать бесполезно
+						it.countries.forEach((c) => it.tried.add(c));
+						it.lastError = e.message;
+						console.warn(`[Dup] "${it.name}": ${e.message} — пропускаю без других стран.`);
+						break;
 					}
 					it.lastError = `${country}: ${e.message}`;
 					console.warn(`[Dup] "${it.name}" не принят через ${country}: ${e.message}`);
