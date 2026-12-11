@@ -1,9 +1,9 @@
 name: Run quest auto completion bot
 
+# Автозапуск — Cloudflare Worker (cloudflare-worker/worker.js) каждый день в 10:00 МСК.
+# Встроенный schedule GitHub убран: он запускался с большими задержками.
 on:
     workflow_dispatch: {}
-    schedule:
-        - cron: '15 0 * * *'
 
 # Один запуск за раз — иначе два бота будут делить один прокси ur.io и один токен
 concurrency:
