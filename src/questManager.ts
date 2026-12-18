@@ -1,4 +1,5 @@
 import { APIApplication } from 'discord-api-types/v10';
+import type { REST } from '@discordjs/rest';
 import { solveCaptcha } from './captcha';
 import { ClientQuest } from './client';
 import type {
@@ -173,9 +174,9 @@ export class QuestManager implements Iterable<Quest> {
 	acceptQuest(
 		quest: Quest,
 		isAndroid = false,
-		opts: { dispatcher?: unknown; timezone?: string } = {},
+		opts: { dispatcher?: unknown; timezone?: string; rest?: REST } = {},
 	): Promise<Quest | undefined> {
-		return this.client.rest
+		return (opts.rest ?? this.client.rest)
 			.post(`/quests/${quest.id}/enroll`, {
 				body: {
 					location: isAndroid ? 12 : 11, // QUEST_HOME_MOBILE : QUEST_HOME_DESKTOP | https://docs.discord.food/resources/quests#quest-content-type
@@ -291,32 +292,45 @@ export class QuestManager implements Iterable<Quest> {
 		}
 	}
 
-	async doingQuest(quest: Quest) {
+	/**
+	 * Фаза 1 («принятие»): только запись на квест, если он ещё не принят. Ничего не выполняет.
+	 * Возвращает true, если квест готов к выполнению (уже был принят или принят сейчас).
+	 */
+	async ensureEnrolled(quest: Quest): Promise<boolean> {
 		const questName = quest.config.messages.quest_name;
+		if (quest.isEnrolledQuest()) {
+			console.log(`Already enrolled in quest "${questName}".`);
+			return true;
+		}
 		const isAndroid =
 			Boolean(quest.config.task_config_v2.tasks.WATCH_VIDEO_ON_MOBILE) &&
 			!Boolean(quest.config.task_config_v2.tasks.WATCH_VIDEO);
-		if (!quest.isEnrolledQuest()) {
-			console.log(
-				`Enrolling in quest "${questName}" (${isAndroid ? 'Android' : 'Desktop'} version)...`,
+		console.log(
+			`Enrolling in quest "${questName}" (${isAndroid ? 'Android' : 'Desktop'} version)...`,
+		);
+		try {
+			await this.acceptQuest(quest, isAndroid);
+			return true;
+		} catch (err: any) {
+			const isRateLimit = err?.name === 'RateLimitError' || err?.message?.includes('rate limit');
+			const retrySec = err?.retryAfter ? Math.ceil(err.retryAfter / 1000) : null;
+			const reason = isRateLimit
+				? `Лимит запросов Discord на запись (Rate limit cooldown ${retrySec ? retrySec + 's' : ''})`
+				: (err?.rawError?.message || err?.message || String(err));
+			console.warn(
+				`[Skip] Failed to enroll in quest "${questName}" — skipping: ${reason}`,
 			);
-			try {
-				await this.acceptQuest(quest, isAndroid);
-			} catch (err: any) {
-				const isRateLimit = err?.name === 'RateLimitError' || err?.message?.includes('rate limit');
-				const retrySec = err?.retryAfter ? Math.ceil(err.retryAfter / 1000) : null;
-				const reason = isRateLimit
-					? `Лимит запросов Discord на запись (Rate limit cooldown ${retrySec ? retrySec + 's' : ''})`
-					: (err?.rawError?.message || err?.message || String(err));
-				console.warn(
-					`[Skip] Failed to enroll in quest "${questName}" — skipping: ${reason}`,
-				);
-				this.client.setQuestError(quest.id, `Не удалось записаться (${reason})`);
-				return;
-			}
-		} else {
-			console.log(`Already enrolled in quest "${questName}".`);
+			this.client.setQuestError(quest.id, `Не удалось записаться (${reason})`);
+			return false;
 		}
+	}
+
+	/**
+	 * Фаза 2 («выполнение»): квест уже принят — выполняет таймеры/видео/активности.
+	 * Вызывать только после ensureEnrolled(quest) === true.
+	 */
+	async executeQuest(quest: Quest) {
+		const questName = quest.config.messages.quest_name;
 		const applicationName = quest.config.application.name;
 		const taskConfig = quest.config.task_config_v2;
 		const taskName = [
@@ -387,6 +401,10 @@ export class QuestManager implements Iterable<Quest> {
 				);
 			}
 		}
+	}
+	/** Старое поведение (принять + сразу выполнить) — оставлено для совместимости. */
+	async doingQuest(quest: Quest) {
+		if (await this.ensureEnrolled(quest)) await this.executeQuest(quest);
 	}
 	async doingWatchVideoQuest(
 		quest: Quest,

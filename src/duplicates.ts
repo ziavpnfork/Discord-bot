@@ -9,6 +9,7 @@
  *    Выполнение (таймеры/видео/активности) идёт дальше с обычного IP GitHub Actions параллельно.
  */
 import { fetch } from 'undici';
+import { createDiscordRest } from './client';
 import type { ClientQuest } from './client';
 import type { AllQuestsResponse } from './interface';
 import { Quest } from './quest';
@@ -31,6 +32,9 @@ const CFG = {
 	enrollDelayMs: num(process.env.DUP_ENROLL_DELAY_MS, 3000),
 	enrollMaxWaitSec: num(process.env.ENROLL_MAX_WAIT_SEC, 90),
 	proxyRetries: num(process.env.UR_PROXY_RETRIES, 2),
+	// Общий потолок на всю фазу приёма дублей — страховка от зависшего запроса через прокси,
+	// который иначе не даёт стартовать выполнению обычных квестов (фаза 2 ждёт конца этой фазы).
+	phaseTimeoutSec: num(process.env.DUP_PHASE_TIMEOUT_SEC, 240),
 	// прокси, который не ответил на проверку страны, считаем нерабочим и пересоздаём
 	strictCountry: !/^(0|false|no)$/i.test(process.env.UR_STRICT_COUNTRY ?? ''),
 };
@@ -121,7 +125,7 @@ function parseOverrides(): Record<string, string | string[]> {
 	}
 }
 
-type EnrollErrKind = 'rate' | 'captcha' | 'blocked' | 'already' | 'network' | 'unknown' | 'region';
+type EnrollErrKind = 'rate' | 'captcha' | 'blocked' | 'already' | 'network' | 'unknown' | 'unauthorized' | 'region';
 function classifyEnrollError(err: any): { kind: EnrollErrKind; retryMs: number; message: string } {
 	const raw = err?.rawError ?? {};
 	const status: number | undefined = err?.status ?? err?.statusCode;
@@ -138,6 +142,8 @@ function classifyEnrollError(err: any): { kind: EnrollErrKind; retryMs: number; 
 	if (/enrollment.*blocked|blocked until|suspend/i.test(message)) return { kind: 'blocked', retryMs: 0, message };
 	if (/already/i.test(message)) return { kind: 'already', retryMs: 0, message };
 	if (/unknown quest/i.test(message)) return { kind: 'unknown', retryMs: 0, message: 'Discord: Unknown quest (не отдаёт этот квест аккаунту)' };
+	// @discordjs/rest сам стирает токен при HTTP 401 — обычно отвечает так на запрос через прокси другой страны
+	if (/expected token to be set/i.test(message)) return { kind: 'unauthorized', retryMs: 0, message: 'Discord ответил 401 на запрос через прокси (сессия через другую страну выглядит подозрительно)' };
 	const code = String(err?.code ?? err?.cause?.code ?? '');
 	if (
 		(typeof status === 'number' && [407, 502, 503, 504].includes(status)) ||
@@ -282,10 +288,20 @@ export async function runDuplicates(
 	if (auth.warning) summary.note = auth.warning;
 
 	const mgr = new UrProxyManager(auth.token);
+	// Отдельный REST-клиент для принятия через прокси: @discordjs/rest стирает свой токен при HTTP 401,
+	// изоляция не даёт такому сбою сломать параллельно выполняющиеся обычные квесты.
+	// Метка 'proxy <страна>' нужна детектору пересечения IP в src/debug.ts.
+	const dupLabel = { value: 'proxy (страна не выбрана)' };
+	const dupRest = createDiscordRest(client.token, () => dupLabel.value);
 	const ctx = { stop: undefined as string | undefined };
 	try {
 		await mgr.cleanupStale();
+		const deadline = Date.now() + CFG.phaseTimeoutSec * 1000;
 		while (queue.length && !ctx.stop) {
+			if (Date.now() > deadline) {
+				ctx.stop = `Истёк общий лимит времени на приём дублей (${CFG.phaseTimeoutSec} с) — остальные примутся в следующий запуск`;
+				break;
+			}
 			// у кого кончились страны — в пропущенные
 			for (const it of queue) {
 				if (!it.countries.some((c) => !it.tried.has(c))) {
@@ -308,8 +324,9 @@ export async function runDuplicates(
 			}
 			const [country, { items: group }] = [...groups.entries()].sort((a, b) => b[1].score - a[1].score)[0];
 			group.forEach((it) => it.tried.add(country));
+			dupLabel.value = `proxy ${country}`;
 
-			const enrolledIds = await enrollCountry(client, mgr, country, group, summary, ctx, onReady);
+			const enrolledIds = await enrollCountry(client, mgr, dupRest, country, group, summary, ctx, onReady);
 			queue = queue.filter((it) => !enrolledIds.has(it.quest.id));
 		}
 		if (ctx.stop) {
@@ -329,6 +346,7 @@ export async function runDuplicates(
 async function enrollCountry(
 	client: ClientQuest,
 	mgr: UrProxyManager,
+	dupRest: ReturnType<typeof createDiscordRest>,
 	country: string,
 	group: PlanItem[],
 	summary: DupSummary,
@@ -392,6 +410,7 @@ async function enrollCountry(
 					await client.questManager!.acceptQuest(it.quest, isAndroid, {
 						dispatcher: proxy.agent,
 						timezone: COUNTRY_TZ[country],
+						rest: dupRest,
 					});
 					if (!it.quest.isEnrolledQuest()) it.quest.updateUserStatus(fallbackUserStatus(it.quest.id) as any);
 					break;
@@ -429,6 +448,14 @@ async function enrollCountry(
 						it.countries.forEach((c) => it.tried.add(c));
 						it.lastError = e.message;
 						console.warn(`[Dup] "${it.name}": ${e.message} — пропускаю без других стран.`);
+						break;
+					}
+					if (e.kind === 'unauthorized') {
+						// @discordjs/rest стёр токен на этом клиенте — вернём его на случай, если решим не
+						// останавливаться, но дальше пробовать страны почти наверняка бесполезно: Discord
+						// явно отклоняет сессию, пришедшую через другой IP, пока не кончился основной прогон.
+						dupRest.setToken(client.token);
+						ctx.stop = `${e.message} — дубли остановлены на этот запуск, обычные квесты продолжают выполняться`;
 						break;
 					}
 					it.lastError = `${country}: ${e.message}`;

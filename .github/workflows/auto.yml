@@ -57,6 +57,7 @@ jobs:
                   DUP_COUNTRY_OVERRIDES: ${{ vars.DUP_COUNTRY_OVERRIDES }}
                   ENROLL_MAX_WAIT_SEC: ${{ vars.ENROLL_MAX_WAIT_SEC }}
                   LIVE_REPORT: ${{ vars.LIVE_REPORT }}
+                  DEBUG: ${{ vars.DEBUG }}
               run: |
                   npm run github
 
