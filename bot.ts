@@ -17,6 +17,13 @@ const UNSUPPORTED: Record<string, string> = {
 	STREAM_ON_DESKTOP: 'Стримы не поддерживаются в Node — выполни в приложении Discord',
 };
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const jitter = (ms: number) => ms + Math.floor(Math.random() * ms * 0.5);
+// Пауза между принятием ОБЫЧНЫХ квестов (не считая тех, что уже были приняты раньше —
+// для них сети вообще нет). Без неё Discord видит десятки /enroll почти одновременно
+// и может посчитать это автоматизацией — именно так один раз реально аннулировало токен.
+const ENROLL_DELAY_MS = Number(process.env.ENROLL_DELAY_MS) || 7_000;
+
 // Общее состояние запуска (нужно и живой карточке, и обработчику остановки)
 const results: QuestResult[] = [];
 const running = new Set<Quest>();
@@ -42,6 +49,11 @@ function queueForExecution(quest: Quest) {
  * завершено, поэтому запросы с основного IP и через прокси никогда не идут одновременно.
  */
 async function executeAll(): Promise<void> {
+	if (client.sessionDead) {
+		// Токен реально мёртв — пробовать нечего, не плодим десятки одинаковых ошибок.
+		for (const quest of toExecute) results.push({ quest, status: 'failed', durationMs: 0, reason: client.sessionDead });
+		return;
+	}
 	const tasks = toExecute.map((quest) =>
 		(async () => {
 			running.add(quest);
@@ -87,25 +99,36 @@ client.once(GatewayDispatchEvents.Ready, async ({ data }) => {
 		const quests = client.questManager!.filterQuestsValidToDo();
 		console.log(`Found ${quests.length} valid quests to do.`);
 
-		// ФАЗА 1а: принимаем ВСЕ обычные квесты (основной IP). Выполнение ещё не начинаем.
+		// ФАЗА 1а: принимаем ВСЕ обычные квесты (основной IP) ПО ОДНОМУ, с паузой между теми,
+		// кого реально приходится записывать (уже принятые квесты сети не дёргают — без паузы).
+		// Пачка /enroll почти одновременно — именно то, на чём Discord один раз аннулировал токен.
 		phase = `📝 Принимаю обычные квесты (${quests.length})…`;
 		live.bump();
-		await Promise.all(
-			quests.map(async (quest) => {
-				if (await client.questManager!.ensureEnrolled(quest)) {
-					queueForExecution(quest);
-				} else {
+		for (let i = 0; i < quests.length; i++) {
+			if (client.sessionDead) {
+				for (const q of quests.slice(i)) {
 					found++;
-					results.push({
-						quest,
-						status: 'failed',
-						durationMs: 0,
-						reason: client.questErrors.get(quest.id) ?? 'Не удалось записаться',
-					});
-					live.bump();
+					results.push({ quest: q, status: 'failed', durationMs: 0, reason: client.sessionDead });
 				}
-			}),
-		);
+				live.bump();
+				break;
+			}
+			const quest = quests[i];
+			const needsNetwork = !quest.isEnrolledQuest();
+			if (await client.questManager!.ensureEnrolled(quest)) {
+				queueForExecution(quest);
+			} else {
+				found++;
+				results.push({
+					quest,
+					status: 'failed',
+					durationMs: 0,
+					reason: client.questErrors.get(quest.id) ?? 'Не удалось записаться',
+				});
+				live.bump();
+			}
+			if (needsNetwork && i < quests.length - 1) await sleep(jitter(ENROLL_DELAY_MS));
+		}
 
 		// ФАЗА 1б: принимаем дубли из других стран через прокси ur.io. Основной IP в это время
 		// запросов к Discord не шлёт — обычные квесты уже приняты, а выполнять начнём только после.

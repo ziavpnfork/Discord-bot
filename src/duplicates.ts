@@ -29,7 +29,9 @@ const CFG = {
 	maxAgeDays: num(process.env.DUP_MAX_AGE_DAYS, 180),
 	maxLookups: num(process.env.DUP_MAX_LOOKUPS, 40),
 	minLeftMin: num(process.env.DUP_MIN_LEFT_MIN, 30),
-	enrollDelayMs: num(process.env.DUP_ENROLL_DELAY_MS, 3000),
+	// совпадает по порядку величины с ENROLL_DELAY_MS для обычных квестов — чтобы весь
+	// приём (и обычные, и дубли) выглядел для Discord одинаково неспешно
+	enrollDelayMs: num(process.env.DUP_ENROLL_DELAY_MS, 7000),
 	enrollMaxWaitSec: num(process.env.ENROLL_MAX_WAIT_SEC, 90),
 	proxyRetries: num(process.env.UR_PROXY_RETRIES, 2),
 	// Общий потолок на всю фазу приёма дублей — страховка от зависшего запроса через прокси,
@@ -277,6 +279,11 @@ export async function runDuplicates(
 		summary.stoppedReason = `Discord заблокировал запись до ${response.quest_enrollment_blocked_until}`;
 		return summary;
 	}
+	if (client.sessionDead) {
+		summary.stoppedReason = `${client.sessionDead} — дубли в этот запуск не принимались`;
+		for (const it of queue) summary.skipped.push({ name: it.name, reason: summary.stoppedReason });
+		return summary;
+	}
 
 	const auth = await resolveUrToken();
 	if (!auth.token) {
@@ -298,6 +305,10 @@ export async function runDuplicates(
 		await mgr.cleanupStale();
 		const deadline = Date.now() + CFG.phaseTimeoutSec * 1000;
 		while (queue.length && !ctx.stop) {
+			if (client.sessionDead) {
+				ctx.stop = `${client.sessionDead} — приём дублей остановлен`;
+				break;
+			}
 			if (Date.now() > deadline) {
 				ctx.stop = `Истёк общий лимит времени на приём дублей (${CFG.phaseTimeoutSec} с) — остальные примутся в следующий запуск`;
 				break;

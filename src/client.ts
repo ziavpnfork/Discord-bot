@@ -129,6 +129,9 @@ export class ClientQuest extends Client {
 	public questManager: QuestManager | null = null;
 	/** Сырой токен (нужен, чтобы при необходимости поднять независимый REST-клиент, см. createDiscordRest). */
 	public token = '';
+	/** Если не null — Discord по-настоящему аннулировал токен (не просто локальная очистка в
+	 * @discordjs/rest). Дальнейшие запросы бессмысленны — см. использование в bot.ts/duplicates.ts. */
+	public sessionDead: string | null = null;
 	/** Сырой ответ /quests/@me последнего запроса (нужен для excluded_quests). */
 	public lastQuestsResponse: AllQuestsResponse | null = null;
 	public websocketManager: WebSocketManager;
@@ -166,10 +169,22 @@ export class ClientQuest extends Client {
 		this.token = token;
 		this.websocketManager = gateway;
 		// События шлюза: при DEBUG=1 видно всё; closed/invalidSession/error важны всегда —
-		// именно так Discord сигналит о разрыве/компрометации сессии.
-		(gateway as any).on('error', (err: any) => console.error('[WS error]', err?.message ?? err));
-		(gateway as any).on('closed', (code: any) => console.warn(`[WS closed] shard ${code?.shardId ?? ''} code ${code?.code ?? code}`));
-		(gateway as any).on('invalidSession', () => console.warn('[WS] Discord прислал Invalid Session — сессию признали недействительной.'));
+		// именно так Discord сигналит о разрыве/компрометации сессии. Коды 4004/4003 и Invalid
+		// Session означают, что токен ДЕЙСТВИТЕЛЬНО аннулирован Discord — не локальная проверка
+		// @discordjs/rest, а настоящая блокировка. Дальше пытаться нечего, только сообщить об этом.
+		(gateway as any).on('error', (err: any) => {
+			console.error('[WS error]', err?.message ?? err);
+			if (/auth/i.test(String(err?.message ?? err))) this.sessionDead ??= `Discord: ${err?.message ?? err}`;
+		});
+		(gateway as any).on('closed', (code: any) => {
+			const c = code?.code ?? code;
+			console.warn(`[WS closed] shard ${code?.shardId ?? ''} code ${c}`);
+			if (c === 4004 || c === 4003) this.sessionDead ??= `Discord закрыл сессию с кодом ${c} (токен аннулирован)`;
+		});
+		(gateway as any).on('invalidSession', () => {
+			console.warn('[WS] Discord прислал Invalid Session — сессию признали недействительной.');
+			this.sessionDead ??= 'Discord прислал Invalid Session — сессия признана недействительной';
+		});
 		(gateway as any).on('resumed', () => dlog('WS resumed'));
 		(gateway as any).on('debug', (msg: any) => dlog('WS', msg));
 	}
